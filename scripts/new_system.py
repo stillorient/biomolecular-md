@@ -1,15 +1,18 @@
 """Fresh MD planning files and provenance checks. No molecular execution API.
 
-This audits declared files/coverage, not chemistry, scientific reasoning or
-test semantics. A successful check never constitutes runtime authorization.
+Validate file bindings and structured static test results. This cannot prove
+test authenticity, scientific validity or authorization to run a simulation.
 """
 from pathlib import Path
 import argparse
 import hashlib
 import json
+import math
 import re
 
 SKILL = Path(__file__).resolve().parents[1]
+TEMPLATES = {'A.md': 'system-decision-card.md', 'B.md': 'md-plan-card.md',
+             'system-assessment.md': 'new-system-assessment.md'}
 
 
 def digest(value):
@@ -34,11 +37,20 @@ def unique_object(pairs):
     return result
 
 
-def read(path):
+def parse_json(source):
     def bad(value):
         raise ValueError('nonfinite JSON number: ' + value)
-    return json.loads(Path(path).read_text(encoding='utf-8'),
-        object_pairs_hook=unique_object, parse_constant=bad)
+
+    def finite(value):
+        number = float(value)
+        return number if math.isfinite(number) else bad(value)
+
+    return json.loads(source, object_pairs_hook=unique_object,
+                      parse_constant=bad, parse_float=finite)
+
+
+def read(path):
+    return parse_json(Path(path).read_text(encoding='utf-8'))
 
 
 def write(path, value):
@@ -62,9 +74,7 @@ def initialize(system_id, inputs, output):
         raise ValueError('refusing to overwrite an existing plan directory')
     # Read templates before creating output; no case data or runtime is imported.
     templates = {name: (SKILL / 'assets' / source).read_text(encoding='utf-8')
-        for name, source in [('A.md', 'system-decision-card.md'),
-                             ('B.md', 'md-plan-card.md'),
-                             ('system-assessment.md', 'new-system-assessment.md')]}
+                 for name, source in TEMPLATES.items()}
     scope = scope_id(system_id, files)
     out.mkdir(parents=True, exist_ok=False)
     for name, body in templates.items():
@@ -92,10 +102,44 @@ def leaves(value, pointer=''):
         yield pointer, value
 
 
+def text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def verified_fields(report, context, consumers):
+    """Read test-runner claims without executing the report or its producer."""
+    keys = {'schema', 'context_sha256', 'passed', 'tests_run', 'tests',
+            'failures', 'errors', 'forbidden_calls'}
+    if (not isinstance(report, dict) or set(report) != keys or
+            report['schema'] != 'md-static-verification-1'):
+        raise ValueError('expected md-static-verification-1 report')
+    if report['context_sha256'] != context:
+        raise ValueError('report is for another implementation context')
+    tests = report['tests']
+    if (not isinstance(tests, list) or not tests or type(report['tests_run']) is not int
+            or report['tests_run'] != len(tests)):
+        raise ValueError('empty or inconsistent test count')
+    if report['passed'] is not True or any(report[k] != [] for k in
+                                            ('failures', 'errors', 'forbidden_calls')):
+        raise ValueError('unsuccessful tests or forbidden calls')
+    checked, names = set(), set()
+    for test in tests:
+        if (not isinstance(test, dict) or set(test) != {'name', 'passed', 'fields'}
+                or not text(test['name']) or test['name'] in names or test['passed'] is not True
+                or not isinstance(test['fields'], dict) or not test['fields']):
+            raise ValueError('invalid, duplicate, empty or failed test')
+        names.add(test['name'])
+        for pointer, consumer in test['fields'].items():
+            if not text(consumer) or consumers.get(pointer) != consumer:
+                raise ValueError('unexpected field or consumer: ' + pointer)
+            checked.add(pointer)
+    return checked
+
+
 def check(record_path):
     base = Path(record_path).resolve().parent
     record = read(record_path)
-    issues, implementation_issues = [], []
+    issues, implementation_issues, evidence_issues = [], [], []
 
     def need(ok, message, bucket=issues):
         if not ok:
@@ -111,8 +155,14 @@ def check(record_path):
         need(actual == item.get('sha256'), label + ': missing/stale SHA256', bucket)
         return actual
 
-    def text(value):
-        return isinstance(value, str) and bool(value.strip())
+    def document(item, name):
+        actual = bound_file(item, name)
+        if actual:
+            body = (base / item['path']).read_text(encoding='utf-8-sig')
+            body = re.sub(r'^\s*<!--.*?-->', '', body, count=1, flags=re.S).strip()
+            template = (SKILL / 'assets' / TEMPLATES[name]).read_text(encoding='utf-8')
+            need(body and body != template.strip(), name + ': empty or unchanged template')
+        return actual
 
     need(record.get('schema') == 'md-new-system-1', 'wrong schema')
     need(text(record.get('system_id')), 'missing system_id')
@@ -125,9 +175,9 @@ def check(record_path):
     need(len({x['path'] for x in current}) == len(current), 'duplicate inputs')
     scope = scope_id(record.get('system_id'), current)
     need(scope == record.get('scope_sha256'), 'scope mismatch: new input/system requires reassessment')
-    assessment = bound_file(record.get('assessment'), 'assessment')
+    assessment = document(record.get('assessment'), 'system-assessment.md')
     cards = record.get('cards', {})
-    card_hashes = {k: bound_file(cards.get(k), 'card ' + k) for k in ('A', 'B')}
+    card_hashes = {k: document(cards.get(k), k + '.md') for k in ('A', 'B')}
     decision_context = digest({'scope_sha256': scope, 'assessment_sha256': assessment, 'A_card_sha256': card_hashes['A']})
     config_hash = bound_file(record.get('configuration'), 'configuration')
     config = read(base / record['configuration']['path']) if config_hash else {}
@@ -159,22 +209,52 @@ def check(record_path):
     need(bool(code_files), 'no current implementation files', implementation_issues)
     context = digest({'decision_context_sha256': decision_context, 'B_card_sha256': card_hashes['B'],
         'configuration_sha256': config_hash, 'files': sorted(code_files, key=lambda x: x['path'])})
-    covered = set()
+    consumers, reports = {}, {}
     for row in impl.get('coverage', []):
         pointer = row.get('pointer')
-        need(pointer in values and pointer not in covered, 'unknown/duplicate implementation field: ' + str(pointer), implementation_issues)
-        covered.add(pointer)
+        need(pointer in values and pointer not in consumers, 'unknown/duplicate implementation field: ' + str(pointer), implementation_issues)
+        consumers[pointer] = row.get('consumer')
         need(text(row.get('consumer')), 'missing consuming function/option: ' + str(pointer), implementation_issues)
         need(row.get('context_sha256') == context, 'implementation verification context changed/unbound: ' + str(pointer), implementation_issues)
-        bound_file(row.get('evidence'), 'verification ' + str(pointer), implementation_issues)
-    need(covered == set(values), 'unimplemented/unverified fields: ' + str(sorted(set(values) - covered)), implementation_issues)
+        evidence = row.get('evidence')
+        if not isinstance(evidence, dict) or not text(evidence.get('path')):
+            implementation_issues.append('missing evidence: ' + str(pointer))
+            continue
+        path = (base / evidence['path']).resolve()
+        reports.setdefault(path, []).append((pointer, evidence.get('sha256')))
+    need(consumers.keys() == set(values), 'unimplemented/unverified fields: ' +
+         str(sorted(set(values) - consumers.keys())), implementation_issues)
+
+    # Read each report once. A valid file hash alone says nothing about the
+    # version actually tested or whether every referenced field passed.
+    for path, rows in reports.items():
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            implementation_issues.append(f'{path}: {exc}')
+            continue
+        actual = hashlib.sha256(raw).hexdigest()
+        if any(expected != actual for _, expected in rows):
+            implementation_issues.append(f'{path}: missing/stale evidence SHA256')
+            continue
+        try:
+            checked = verified_fields(parse_json(raw.decode('utf-8')), context, consumers)
+            for pointer, _ in rows:
+                need(pointer in checked, f'{path}: no test for {pointer}', evidence_issues)
+        except ValueError as exc:
+            evidence_issues.append(f'{path}: {exc}')
+    files_ok = not (issues or implementation_issues)
+    reports_ok = bool(reports) and not (implementation_issues or evidence_issues)
     return {'parameter_provenance_complete': not issues,
-        'static_handoff_complete': not (issues or implementation_issues),
+        'file_bindings_complete': files_ok,
+        'static_evidence_passed': reports_ok,
+        'static_handoff_complete': files_ok and reports_ok,
         'issues': issues, 'implementation_issues': implementation_issues,
+        'evidence_issues': evidence_issues,
         'expected_scope_sha256': scope, 'expected_decision_context_sha256': decision_context,
         'expected_implementation_context_sha256': context, 'expected_value_sha256': value_hashes,
         'runtime_authorized': False,
-        'limit': 'File/declared coverage audit only. Scientific reasoning, card/config semantics and actual test contents require review; no molecular execution or authorization.'}
+        'limit': 'Declared files and structured test results only. Review test authenticity and scientific validity separately. No execution or authorization.'}
 
 
 def main():
@@ -187,9 +267,14 @@ def main():
     try:
         result = initialize(args.system_id, args.input, args.out) if args.command == 'init' else check(args.record)
         status = 0 if args.command == 'init' or result['static_handoff_complete'] else 2
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
-        result = {'error': str(exc), 'runtime_authorized': False}; status = 2
-    print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        result = {'error': str(exc), 'static_handoff_complete': False,
+                  'static_evidence_passed': False, 'file_bindings_complete': False,
+                  'runtime_authorized': False}
+        status = 2
+    # Escaped JSON also preserves diagnostics for malformed Unicode supplied
+    # in a report and for stdout pipes using a legacy platform encoding.
+    print(json.dumps(result, ensure_ascii=True, indent=2, allow_nan=False))
     return status
 
 

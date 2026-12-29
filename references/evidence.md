@@ -32,7 +32,9 @@
 
 ## 使用来源时的记录格式
 
-补充实现依据（2026-10-20 查阅）：**E25** [GROMACS 官方 Force fields 页面](https://manual.gromacs.org/documentation/current/user-guide/force-fields.html)。本次页面标示 2026.4，分别列出 AMBER19SB 配套水说明与 CHARMM 的非键设置，并提示脂质环境需查具体文献。用于说明参数包、引擎和应用环境的数值约定应一起核对，不构成新体系选型或跨版本照抄数值的依据。实际项目继续按安装版本查证。
+**E25** [GROMACS 2026.4 力场文档](https://manual.gromacs.org/documentation/2026.4/user-guide/force-fields.html)列出 AMBER19SB 配套水说明与 CHARMM 的非键设置，并提示脂质环境需查具体文献。实际项目须按安装版本核对参数包、引擎和应用环境的数值约定，不能跨版本照抄。
+
+**E26** [OpenMM 切换积分器的兼容性说明](https://docs.openmm.org/latest/api-python/generated/openmm.openmm.CompoundIntegrator.html)说明整步与半步速度的时间点不同。两个 leapfrog 积分器的步长不同时也需校正。实际切换前核对具体实现和版本。
 
 在实际 A/B 卡记录：决定与参数 → 来源 ID/具体页节 → 来源体系/条件/观测量 → 与当前体系的差异 → 验证及失败动作。读取不到全文就如实标注；不能把摘要推测写成论文的方法细节。遇到关键组分/新方法不在本索引覆盖范围，补查原始论文及实际版本官方文档后再形成可执行计划。
 
